@@ -39,6 +39,7 @@ To update mano, run the same command again. `./mano version` shows which version
 | `./mano logs [service…]` | Follow the logs                               |
 | `./mano ps`              | Show the container status                     |
 | `./mano sh`              | Open a shell in the app container             |
+| `./mano test [name] [options]` | Run the PHPUnit tests of your plugins and themes, see [Tests](#tests) |
 | `./mano api <user> <method> <route> [body]` | Call the WordPress REST API as a user, see [REST API](#rest-api) |
 | `./mano help`            | List all commands, including project commands |
 | `./mano version`         | Show the mano version                         |
@@ -54,6 +55,19 @@ Anything else is passed through to the app container:
 Commands run in the container's copy of your current folder. From `web/app/plugins/my-plugin` on the host, `../../../../mano composer install` runs in that plugin folder.
 
 mano only allocates a TTY when it runs in a terminal, so pipes and redirects work and output stays byte-exact.
+
+## Tests
+
+```sh
+./mano test                              # all plugins and themes with tests
+./mano test my-plugin                    # only this plugin or theme
+./mano test my-plugin --filter visitor   # options go to PHPUnit
+./mano test --filter registered          # options for all of them
+```
+
+Every plugin and theme with a `phpunit.xml.dist` or `phpunit.xml` counts as tested. mano runs `vendor/bin/phpunit` in its folder inside the container and runs `composer install` there first if `vendor/` is missing. If one plugin fails, the others still run, and `./mano test` exits with code 1.
+
+mano looks in `web/app/plugins`, `web/app/themes` (Bedrock), `wp-content/plugins` and `wp-content/themes`, whichever exist. Other folders go into `.mano/config` as `tests=`.
 
 ## REST API
 
@@ -79,7 +93,7 @@ cat post.json | ./mano api admin POST wp/v2/posts @-    # body from stdin
 
 ## Configuration
 
-mano works without any configuration if your app service is called `app` and your project is mounted at `/var/www/html`. Otherwise, add `.mano/config` to your project:
+mano works without any configuration if your app service is called `app`, your project is mounted at `/var/www/html` and your plugins and themes live in the usual folders. Otherwise, add `.mano/config` to your project. Every key is optional:
 
 ```ini
 # Name of the service in docker-compose.yml that runs PHP
@@ -87,6 +101,10 @@ service=app
 
 # Where the project root is mounted inside that container
 workdir=/var/www/html
+
+# Folders whose plugins and themes ./mano test runs, separated by spaces
+# (default: web/app/plugins, web/app/themes, wp-content/plugins, wp-content/themes)
+tests=wordpress/wp-content/plugins wordpress/wp-content/themes
 ```
 
 mano reads this file as `key=value` lines. It never executes it.

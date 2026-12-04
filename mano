@@ -9,7 +9,7 @@
 #
 set -euo pipefail
 
-MANO_VERSION="0.2.0"
+MANO_VERSION="0.3.0"
 
 # The project root is the folder this script lives in, like Laravel's artisan.
 root="$(cd -P "$(dirname "$0")" && pwd)"
@@ -18,6 +18,7 @@ self="$root/$(basename "$0")"
 # Defaults, overridable per project in .mano/config.
 service="app"
 workdir="/var/www/html"
+test_dirs=""   # empty: detect the usual plugin and theme folders
 
 # .mano/config holds key=value lines. It is parsed, never executed.
 config="$root/.mano/config"
@@ -31,6 +32,7 @@ if [ -f "$config" ]; then
     case "$key" in
       service) service="$value" ;;
       workdir) workdir="${value%/}" ;;
+      tests)   test_dirs="$value" ;;
       *) echo "mano: ignoring unknown key '$key' in .mano/config" >&2 ;;
     esac
   done < "$config"
@@ -45,15 +47,20 @@ case "$here/" in
   *)         target="$workdir" ;;
 esac
 
-# Only request a TTY when attached to a terminal, so pipes and redirects
+# Runs a command in the app container, in the given container folder.
+# Only requests a TTY when attached to a terminal, so pipes and redirects
 # like `./mano wp db export - > dump.sql` stay byte-exact.
-in_app() {
+in_dir() {
+  local dir="$1"
+  shift
   if [ -t 0 ] && [ -t 1 ]; then
-    compose exec -w "$target" "$service" "$@"
+    compose exec -w "$dir" "$service" "$@"
   else
-    compose exec -T -w "$target" "$service" "$@"
+    compose exec -T -w "$dir" "$service" "$@"
   fi
 }
+
+in_app() { in_dir "$target" "$@"; }
 
 commands_dir="$root/.mano/commands"
 
@@ -76,6 +83,8 @@ Docker:
   sh                     Open a shell in the "$service" container
 
 WordPress:
+  test [name] [options]  Run PHPUnit for every plugin and theme with a
+                         phpunit.xml(.dist), or only for <name>
   api <user> <method> <route> [body]
                          Call the REST API as <user>, e.g.
                          ./mano api admin GET wp/v2/posts
@@ -185,6 +194,59 @@ EOF
   exit "$status"
 }
 
+# --- ./mano test --------------------------------------------------------------
+# Runs PHPUnit for every plugin and theme that has a phpunit.xml(.dist).
+# Folders come from `tests=` in .mano/config, or the usual ones that exist.
+
+detect_test_dirs() {
+  local dir
+  for dir in web/app/plugins web/app/themes wp-content/plugins wp-content/themes; do
+    if [ -d "$root/$dir" ]; then printf '%s ' "$dir"; fi
+  done
+}
+
+run_tests() {
+  local dirs only="" dir pkg name pkg_in_app found="" status=0
+  dirs="${test_dirs:-$(detect_test_dirs)}"
+
+  # A first argument without a leading "-" is the name of a plugin or theme.
+  if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
+    only="$1"
+    shift
+  fi
+
+  if [ -z "$dirs" ]; then
+    echo "mano: no plugin or theme folders found. Set them with tests= in .mano/config." >&2
+    exit 1
+  fi
+
+  for dir in $dirs; do
+    for pkg in "$root/${dir%/}"/*/; do
+      [ -f "${pkg}phpunit.xml.dist" ] || [ -f "${pkg}phpunit.xml" ] || continue
+      name="$(basename "$pkg")"
+      if [ -n "$only" ] && [ "$name" != "$only" ]; then continue; fi
+      found=1
+
+      echo "== $name"
+      pkg_in_app="$workdir/${dir%/}/$name"
+      if [ ! -d "${pkg}vendor" ]; then
+        in_dir "$pkg_in_app" composer install || { status=1; continue; }
+      fi
+      in_dir "$pkg_in_app" vendor/bin/phpunit "$@" || status=1
+    done
+  done
+
+  if [ -z "$found" ]; then
+    if [ -n "$only" ]; then
+      echo "mano: no plugin or theme '$only' with a phpunit.xml(.dist) in: $dirs" >&2
+    else
+      echo "mano: no plugin or theme with a phpunit.xml(.dist) in: $dirs" >&2
+    fi
+    exit 1
+  fi
+  exit "$status"
+}
+
 # --- dispatch -----------------------------------------------------------------
 
 cmd="${1:-help}"
@@ -199,6 +261,7 @@ case "$cmd" in
   build)   compose up -d --build "$@"; exit ;;
   logs)    compose logs -f "$@"; exit ;;
   ps)      compose ps "$@"; exit ;;
+  test)    run_tests "$@" ;;
   api)     api "$@" ;;
   sh)
     # Prefer bash, fall back to sh (e.g. on Alpine images).
