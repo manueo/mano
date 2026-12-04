@@ -1,0 +1,2 @@
+# mano is a bash script: CRLF line endings would break it.
+mano text eol=lf

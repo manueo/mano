@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+#
+# mano – the hand. the tool.
+# Drop it into your WordPress project and run wp, composer & co. inside Docker.
+# https://github.com/manueo/mano
+#
+# Put this file into your project root (next to docker-compose.yml), then run:
+#   ./mano help
+#
+set -euo pipefail
+
+MANO_VERSION="0.1.0"
+
+# The project root is the folder this script lives in, like Laravel's artisan.
+root="$(cd -P "$(dirname "$0")" && pwd)"
+self="$root/$(basename "$0")"
+
+# Defaults, overridable per project in .mano/config.
+service="app"
+workdir="/var/www/html"
+
+# .mano/config holds key=value lines. It is parsed, never executed.
+config="$root/.mano/config"
+if [ -f "$config" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    case "$line" in *=*) ;; *) continue ;; esac
+    key="$(printf '%s' "${line%%=*}" | tr -d '[:space:]')"
+    value="$(printf '%s' "${line#*=}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    case "$value" in \"*\"|\'*\') value="${value:1:${#value}-2}" ;; esac
+    case "$key" in
+      service) service="$value" ;;
+      workdir) workdir="${value%/}" ;;
+      *) echo "mano: ignoring unknown key '$key' in .mano/config" >&2 ;;
+    esac
+  done < "$config"
+fi
+
+compose() { (cd "$root" && docker compose "$@"); }
+
+# Inside the container, work in the same subfolder you are in on the host.
+here="$(pwd -P)"
+case "$here/" in
+  "$root"/*) target="$workdir${here#"$root"}" ;;
+  *)         target="$workdir" ;;
+esac
+
+# Only request a TTY when attached to a terminal, so pipes and redirects
+# like `./mano wp db export - > dump.sql` stay byte-exact.
+in_app() {
+  if [ -t 0 ] && [ -t 1 ]; then
+    compose exec -w "$target" "$service" "$@"
+  else
+    compose exec -T -w "$target" "$service" "$@"
+  fi
+}
+
+commands_dir="$root/.mano/commands"
+
+# A project command's description is the first line starting with "## ".
+describe() { { grep -m 1 '^## ' "$1" || true; } | sed 's/^## //'; }
+
+usage() {
+  cat <<EOF
+mano $MANO_VERSION – the hand. the tool.
+
+Usage: ./mano <command> [arguments]
+
+Docker:
+  up [service...]        Start the containers
+  down                   Stop and remove the containers
+  restart [service...]   Restart the containers
+  build                  Rebuild the images and start the containers
+  logs [service...]      Follow the logs (Ctrl+C to quit)
+  ps                     Show the container status
+  sh                     Open a shell in the "$service" container
+EOF
+
+  if [ -d "$commands_dir" ]; then
+    printed=""
+    for file in "$commands_dir"/*; do
+      [ -f "$file" ] || continue
+      if [ -z "$printed" ]; then
+        printf '\nProject commands (.mano/commands):\n'
+        printed=1
+      fi
+      printf '  %-22s %s\n' "$(basename "$file")" "$(describe "$file")"
+    done
+  fi
+
+  cat <<EOF
+
+Anything else runs inside the "$service" container, in the folder you are in:
+  ./mano wp plugin list
+  ./mano composer require wp-plugin/akismet
+  ./mano php -v
+
+  help                   Show this help
+  version                Show the mano version
+EOF
+}
+
+cmd="${1:-help}"
+if [ $# -gt 0 ]; then shift; fi
+
+case "$cmd" in
+  help|-h|--help)       usage; exit ;;
+  version|-v|--version) echo "mano $MANO_VERSION"; exit ;;
+  up)      compose up -d "$@"; exit ;;
+  down)    compose down "$@"; exit ;;
+  restart) compose restart "$@"; exit ;;
+  build)   compose up -d --build "$@"; exit ;;
+  logs)    compose logs -f "$@"; exit ;;
+  ps)      compose ps "$@"; exit ;;
+  sh)
+    # Prefer bash, fall back to sh (e.g. on Alpine images).
+    # shellcheck disable=SC2016
+    in_app sh -c 'if command -v bash >/dev/null 2>&1; then exec bash "$@"; else exec sh "$@"; fi' mano "$@"
+    exit ;;
+esac
+
+# Project command from .mano/commands/<name>.
+case "$cmd" in
+  */*|.*) ;;
+  *)
+    file="$commands_dir/$cmd"
+    if [ -f "$file" ]; then
+      export MANO="$self" MANO_ROOT="$root" MANO_SERVICE="$service" MANO_WORKDIR="$workdir"
+      if [ -x "$file" ]; then exec "$file" "$@"; fi
+      exec bash "$file" "$@"
+    fi
+    ;;
+esac
+
+# Everything else: pass it through to the container.
+in_app "$cmd" "$@"
