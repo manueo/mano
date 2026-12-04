@@ -9,7 +9,7 @@
 #
 set -euo pipefail
 
-MANO_VERSION="0.1.0"
+MANO_VERSION="0.2.0"
 
 # The project root is the folder this script lives in, like Laravel's artisan.
 root="$(cd -P "$(dirname "$0")" && pwd)"
@@ -74,6 +74,11 @@ Docker:
   logs [service...]      Follow the logs (Ctrl+C to quit)
   ps                     Show the container status
   sh                     Open a shell in the "$service" container
+
+WordPress:
+  api <user> <method> <route> [body]
+                         Call the REST API as <user>, e.g.
+                         ./mano api admin GET wp/v2/posts
 EOF
 
   if [ -d "$commands_dir" ]; then
@@ -100,6 +105,88 @@ Anything else runs inside the "$service" container, in the folder you are in:
 EOF
 }
 
+# --- ./mano api --------------------------------------------------------------
+# Calls the WordPress REST API as a user. mano creates a temporary application
+# password for the request and deletes it right after, so only the user name
+# is needed. The URL comes from WordPress itself (rest_url()).
+
+# Runs inside WordPress via `wp eval-file -`. Arguments: user, route, pretty|plain.
+# Prints one line: MANO<tab>user id<tab>login<tab>uuid<tab>password<tab>url
+api_php() {
+  cat <<'PHP'
+<?php
+[$who, $route, $format] = array_pad($args, 3, '');
+
+$user = preg_match('/^\d+$/', $who)
+    ? get_user_by('id', (int) $who)
+    : (get_user_by('login', $who) ?: get_user_by('email', $who));
+if (!$user) {
+    WP_CLI::error("Unknown user '$who'.");
+}
+if (!wp_is_application_passwords_available_for_user($user)) {
+    WP_CLI::error("Application passwords are not available for '{$user->user_login}'. Use HTTPS or set WP_ENVIRONMENT_TYPE to 'local'.");
+}
+
+$created = WP_Application_Passwords::create_new_application_password($user->ID, ['name' => 'mano api (temporary)']);
+if (is_wp_error($created)) {
+    WP_CLI::error($created);
+}
+[$password, $item] = $created;
+
+$url = rest_url(preg_replace('#^/?(wp-json/)?#', '', $route));
+if ($format === 'pretty') {
+    $url = add_query_arg('_pretty', '1', $url);
+}
+
+echo "\nMANO\t{$user->ID}\t{$user->user_login}\t{$item['uuid']}\t{$password}\t{$url}\n";
+PHP
+}
+
+api_uid="" api_login="" api_uuid=""
+
+api_cleanup() {
+  if [ -n "$api_uuid" ]; then
+    in_app wp user application-password delete "$api_uid" "$api_uuid" </dev/null >/dev/null 2>&1 \
+      || echo "mano: could not delete the temporary application password $api_uuid of '$api_login'" >&2
+  fi
+}
+
+api() {
+  if [ $# -lt 3 ]; then
+    cat >&2 <<'EOF'
+Usage: ./mano api <user> <method> <route> [body]
+
+  ./mano api admin GET wp/v2/posts
+  ./mano api admin POST wp/v2/posts '{"title":"Hello","status":"draft"}'
+  ./mano api admin POST wp/v2/posts @post.json
+EOF
+    exit 2
+  fi
+
+  local who="$1" route="$3" body="${4:-}" method format="plain" line api_pass api_url login_esc status=0
+  method="$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')"
+  if [ -t 1 ]; then format="pretty"; fi
+
+  trap api_cleanup EXIT
+  trap 'exit 130' INT TERM
+
+  line="$(api_php | in_app wp eval-file - "$who" "$route" "$format" | grep "^MANO"$'\t' | tail -n 1)"
+  IFS=$'\t' read -r _ api_uid api_login api_uuid api_pass api_url <<< "$line"
+
+  # Pass the credentials through a config file descriptor, not the command line,
+  # so they never show up in the process list.
+  login_esc="$(printf '%s' "$api_login" | sed 's/[\\"]/\\&/g')"
+  set -- -sS --fail-with-body -X "$method" -H 'Accept: application/json'
+  if [ -n "$body" ]; then
+    set -- "$@" -H 'Content-Type: application/json' --data-binary "$body"
+  fi
+  curl "$@" -K <(printf 'user = "%s:%s"\n' "$login_esc" "$api_pass") "$api_url" || status=$?
+  if [ -t 1 ]; then echo; fi
+  exit "$status"
+}
+
+# --- dispatch -----------------------------------------------------------------
+
 cmd="${1:-help}"
 if [ $# -gt 0 ]; then shift; fi
 
@@ -112,6 +199,7 @@ case "$cmd" in
   build)   compose up -d --build "$@"; exit ;;
   logs)    compose logs -f "$@"; exit ;;
   ps)      compose ps "$@"; exit ;;
+  api)     api "$@" ;;
   sh)
     # Prefer bash, fall back to sh (e.g. on Alpine images).
     # shellcheck disable=SC2016

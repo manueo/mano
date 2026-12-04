@@ -16,6 +16,7 @@ mano is a single bash script that lives in your project root, like Laravel's `ar
 - Docker with Compose v2 (`docker compose`)
 - bash: macOS, Linux, or Windows with WSL
 - a `docker-compose.yml` (or `compose.yaml`) in your project root with an app service that has PHP, WP-CLI and Composer
+- curl 7.76 or newer, for `./mano api`
 
 ## Install
 
@@ -38,6 +39,7 @@ To update mano, run the same command again. `./mano version` shows which version
 | `./mano logs [service…]` | Follow the logs                               |
 | `./mano ps`              | Show the container status                     |
 | `./mano sh`              | Open a shell in the app container             |
+| `./mano api <user> <method> <route> [body]` | Call the WordPress REST API as a user, see [REST API](#rest-api) |
 | `./mano help`            | List all commands, including project commands |
 | `./mano version`         | Show the mano version                         |
 
@@ -52,6 +54,28 @@ Anything else is passed through to the app container:
 Commands run in the container's copy of your current folder. From `web/app/plugins/my-plugin` on the host, `../../../../mano composer install` runs in that plugin folder.
 
 mano only allocates a TTY when it runs in a terminal, so pipes and redirects work and output stays byte-exact.
+
+## REST API
+
+```sh
+./mano api <user> <method> <route> [body]
+```
+
+Calls the WordPress REST API as `<user>` (login, email or ID). You don't need a URL or a password: mano asks WordPress for the REST URL, creates a temporary application password for this one request and deletes it right after, also when the request fails or you press Ctrl+C.
+
+```sh
+./mano api admin GET wp/v2/posts
+./mano api admin GET 'wp/v2/posts?status=draft&context=edit'
+./mano api admin POST wp/v2/posts '{"title":"Hello","status":"draft"}'
+./mano api admin POST wp/v2/posts @post.json            # body from a file
+cat post.json | ./mano api admin POST wp/v2/posts @-    # body from stdin
+./mano api admin DELETE 'wp/v2/posts/42?force=true'
+```
+
+- The route is relative to `/wp-json/`; a leading `/wp-json/` is ignored.
+- In a terminal the JSON is pretty-printed. Piped, it stays compact, e.g. for `jq`.
+- On HTTP errors (4xx, 5xx) mano prints WordPress' error JSON and exits with code 22.
+- Application passwords need HTTPS. For local setups on plain http, set `WP_ENVIRONMENT_TYPE='local'` (with Bedrock in `.env`).
 
 ## Configuration
 
